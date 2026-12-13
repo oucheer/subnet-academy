@@ -1,0 +1,22 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { readFile } from 'node:fs/promises'
+import { sourceModule } from './sourceModule.mjs'
+const {evaluateRound}=await sourceModule('gameModel')
+const {evaluateSignals}=await sourceModule('validatorModel')
+const {awardActivity,rankForXp}=await sourceModule('progression')
+const {dispatchRequest,gpuRequests,matchesRoom}=await sourceModule('roomModel')
+const baseline={quality:4,stability:4,speed:4}
+test('game is deterministic and returns an independent allocation',()=>{const input={...baseline};const first=evaluateRound(0,input,'none');assert.deepEqual(first,evaluateRound(0,input,'none'));input.quality=0;assert.equal(first.allocation.quality,4);assert.equal(first.score,68);assert.equal(first.reward,337)})
+test('rejects over-budget, fractional and invalid rounds',()=>{for(const allocation of [{quality:8,stability:8,speed:0},{quality:1.5,stability:0,speed:0},{quality:-1,stability:0,speed:0}])assert.throws(()=>evaluateRound(0,allocation,'none'));assert.throws(()=>evaluateRound(3,baseline,'none'))})
+test('monitor counters the outage and cache helps the peak',()=>{const normal=evaluateRound(2,baseline,'none');const monitor=evaluateRound(2,baseline,'monitor');assert.equal(monitor.stability-normal.stability,17);assert.ok(monitor.score>normal.score);assert.ok(evaluateRound(1,baseline,'cache').score>evaluateRound(1,baseline,'none').score)})
+test('reward reflects the share of competing scores',()=>{const result=evaluateRound(0,baseline,'none');assert.equal(result.share,68/(68+64+70));assert.equal(result.place,2);assert.ok(result.share>0&&result.share<1)})
+test('distributed GPU queues can meet all six deadlines',()=>{let queue=[0,0,0];const results=gpuRequests.map((job,i)=>{const result=dispatchRequest(queue,[0,1,2,0,1,2][i],job);queue=result.queue;return result});assert.equal(results.filter(r=>r.onTime).length,6);assert.equal(queue[0],3.5);assert.equal(queue[1],4);assert.ok(Math.abs(queue[2]-10/3)<1e-12)})
+test('a congested GPU misses deadlines and does not mutate its input',()=>{let queue=[0,0,0];const original=[...queue];const result=dispatchRequest(queue,1,gpuRequests[0]);assert.deepEqual(queue,original);assert.equal(result.onTime,false);assert.equal(result.finish,4);queue=result.queue;assert.equal(dispatchRequest(queue,1,gpuRequests[1]).finish,6);assert.throws(()=>dispatchRequest(queue,3,gpuRequests[0]))})
+test('exact deadline is accepted',()=>{assert.equal(dispatchRequest([0,0,0],1,{size:2,deadline:2}).onTime,true)})
+test('room rewards are idempotent, including after storage round trip',()=>{const initial={completed:['roles'],activities:[],xp:130};const first=awardActivity(initial,'room-64');assert.equal(first.xp,170);assert.deepEqual(first.completed,['roles']);const restored=JSON.parse(JSON.stringify(first));assert.strictEqual(awardActivity(restored,'room-64'),restored);assert.equal(awardActivity(first,'campaign').xp,260);assert.deepEqual(initial.activities,[])})
+test('equal XP shares competition rank',()=>{const rows=[{xp:100},{xp:80},{xp:80},{xp:10}];assert.deepEqual(rows.map(row=>rankForXp(rows,row.xp)),[1,2,2,4]);assert.equal(rankForXp([{xp:80},{xp:80}],80),1)})
+test('room search handles names, numbers, padded SN identifiers and no matches',()=>{const room={id:64,name:'Chutes',description:'GPU compute'};for(const query of ['chutes',' GPU ','64','SN64','sn 064','SN-64','#64'])assert.ok(matchesRoom(room,query),query);assert.equal(matchesRoom(room,'SN6'),false);assert.equal(matchesRoom(room,'missing'),false)})
+test('snapshot has unique subnet IDs and all curated rooms',async()=>{const snapshot=JSON.parse(await readFile(new URL('../src/subnetSnapshot.json',import.meta.url),'utf8'));assert.ok(Number.isFinite(Date.parse(snapshot.asOf)));const ids=snapshot.subnets.map(room=>room.id);assert.equal(new Set(ids).size,ids.length);assert.ok(ids.every(id=>Number.isInteger(id)&&id>0));for(const id of [1,8,13,64])assert.ok(ids.includes(id));assert.ok(snapshot.subnets.every(room=>typeof room.name==='string'&&typeof room.description==='string'))})
+
+test('validator weights change rankings without changing submitted metrics',()=>{const first=evaluateSignals(80);const second=evaluateSignals(30);assert.equal(first[0].name,'Pulse');assert.equal(second[0].name,'Steady');assert.ok(Math.abs(first.reduce((n,row)=>n+row.share,0)-1)<1e-12);for(const row of first)assert.equal(row.quality,second.find(item=>item.id===row.id).quality);assert.throws(()=>evaluateSignals(101))})
